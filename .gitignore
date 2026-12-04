@@ -1,0 +1,4 @@
+/gripen
+/gripen.exe
+*.test
+internal/web/ui/node_modules/
