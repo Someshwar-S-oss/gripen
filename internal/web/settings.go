@@ -13,7 +13,7 @@ import (
 // toward the login lockout like any other.
 func (s *Server) reauth(r *http.Request, pw string) bool {
 	ip := clientIP(r)
-	if s.lim.blocked(ip) {
+	if !s.lim.take(ip) {
 		return false
 	}
 	s.store.mu.Lock()
@@ -23,9 +23,10 @@ func (s *Server) reauth(r *http.Request, pw string) bool {
 	}
 	s.store.mu.Unlock()
 	if hash == nil || !checkPassword(hash, pw) {
-		s.lim.fail(ip, "bad password on re-authentication")
+		s.lim.note(ip, "bad password on re-authentication")
 		return false
 	}
+	s.lim.reset(ip)
 	return true
 }
 

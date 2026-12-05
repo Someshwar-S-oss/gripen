@@ -57,7 +57,7 @@ func (c *AlertConfig) validate() error {
 		return errors.New("Telegram: bot token looks like 123456:ABC…, chat ID like 123456789, -100… or @channel")
 	}
 	if c.SMTPHost != "" {
-		if !reHostname.MatchString(c.SMTPHost) {
+		if !reHostname.MatchString(c.SMTPHost) || api.InternalHost(c.SMTPHost) {
 			return errors.New("SMTP host is not a valid hostname")
 		}
 		if c.SMTPPort != 465 && c.SMTPPort != 587 && c.SMTPPort != 25 && c.SMTPPort != 2525 {

@@ -3,9 +3,11 @@ package root
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -85,7 +87,29 @@ func (s *Server) openLog(w io.Writer, name, id string) *oplog {
 		return &oplog{Writer: w}
 	}
 	fmt.Fprintf(f, "=== %s\n", time.Now().UTC().Format(time.RFC3339))
-	return &oplog{Writer: io.MultiWriter(f, w), file: f}
+	return &oplog{Writer: io.MultiWriter(&logCap{f: f}, w), file: f}
+}
+
+// maxLog caps each release log, so a build that prints forever can't fill
+// the disk (the client stream still gets everything).
+const maxLog = 8 << 20
+
+type logCap struct {
+	f *os.File
+	n int
+}
+
+func (c *logCap) Write(p []byte) (int, error) {
+	if left := maxLog - c.n; left > 0 {
+		if len(p) <= left {
+			c.f.Write(p)
+		} else {
+			c.f.Write(p[:left])
+			c.f.WriteString("\n[log truncated: over 8 MB]\n")
+		}
+	}
+	c.n += len(p)
+	return len(p), nil
 }
 
 func (o *oplog) Close() {
@@ -124,14 +148,34 @@ func buildMemMB() int {
 	return max(kb*3/4>>10, 256)
 }
 
+type buildSpec struct {
+	Env []string `json:"env"`
+	Cmd string   `json:"cmd"`
+}
+
 // runBuild runs a shell command as the site user inside a transient systemd
 // scope with a memory cap and low CPU weight.
+//
+// systemd-run itself runs as root until it execs the command, so it must not
+// see the site's variables (LD_PRELOAD would load a site file into root).
+// It gets a fixed environment; the site's travels on stdin to `gripen
+// _build`, which applies it only after systemd-run has dropped to the user.
 func runBuild(ctx context.Context, u sysUser, dir string, env []string, w io.Writer, command string) error {
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	spec, err := json.Marshal(buildSpec{Env: env, Cmd: command})
+	if err != nil {
+		return err
+	}
 	cmd := exec.CommandContext(ctx, "systemd-run", "--scope", "--quiet", "--collect",
 		"--uid="+strconv.Itoa(u.uid), "--gid="+strconv.Itoa(u.gid),
 		"-p", fmt.Sprintf("MemoryMax=%dM", buildMemMB()), "-p", "MemorySwapMax=0", "-p", "CPUWeight=20",
-		"--", "/bin/sh", "-c", command)
-	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = dir, env, w, w
+		"--", self, "_build")
+	cmd.Dir, cmd.Stdout, cmd.Stderr = dir, w, w
+	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8"}
+	cmd.Stdin = bytes.NewReader(spec)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 5 * time.Second
@@ -181,6 +225,73 @@ func setLink(name, link, id string) error {
 		return err
 	}
 	return os.Rename(tmp, filepath.Join(base, link))
+}
+
+// sealRelease readies a static release for Caddy, whose file_server follows
+// symlinks and can read every certificate key on the server:
+//
+//   - releases/ becomes root:gs-NAME 1771 (sticky), so the site user can
+//     still add releases but can't rename or remove one it no longer owns;
+//   - every directory in the release becomes root's and not writable by the
+//     site user, so nothing in it can be added, swapped or relinked later;
+//   - a symlink that resolves outside the release fails the go-live.
+//
+// Each directory is taken over before it is read, so a process a build left
+// behind can't slip an entry in after the check.
+func sealRelease(name, id string) error {
+	u, err := lookupUser("gs-" + name)
+	if err != nil {
+		return err
+	}
+	// base is root's, so releases/ itself can't be swapped for a link.
+	return sealIn(filepath.Join(siteDir(name), "releases"), id, u.gid)
+}
+
+func sealIn(rels, id string, gid int) error {
+	if err := os.Lchown(rels, 0, gid); err != nil {
+		return err
+	}
+	if err := os.Chmod(rels, os.ModeSticky|0o771); err != nil {
+		return err
+	}
+	r, err := os.OpenRoot(filepath.Join(rels, id))
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	err = fs.WalkDir(r.FS(), ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		switch {
+		case d.IsDir():
+			fi, err := r.Lstat(p)
+			if err != nil {
+				return err
+			}
+			if err := r.Lchown(p, 0, 0); err != nil {
+				return err
+			}
+			return r.Chmod(p, fi.Mode().Perm()&^0o022)
+		case d.Type()&fs.ModeSymlink != 0:
+			// os.Root resolves the link and refuses to leave the release.
+			if _, err := r.Stat(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return fmt.Errorf("symlink %s leads outside the release", p)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	// Until "." was root's, the site user could have renamed it away: the
+	// release must still be the directory that was sealed.
+	sealed, err1 := r.Stat(".")
+	here, err2 := os.Lstat(filepath.Join(rels, id))
+	if err1 != nil || err2 != nil || !os.SameFile(sealed, here) {
+		return errors.New("release changed while it was being prepared; deploy again")
+	}
+	return nil
 }
 
 func newReleaseDir(name string) (string, string, error) {
@@ -348,6 +459,11 @@ func (s *Server) goLive(name, id string, w io.Writer) error {
 		return fmt.Errorf("release %s not found", id)
 	}
 	if !st.HasService() {
+		if st.Type == api.TypeStatic {
+			if err := sealRelease(name, id); err != nil {
+				return err
+			}
+		}
 		return setLink(name, "current", id)
 	}
 	old := st.Slot
@@ -672,11 +788,15 @@ func deployKey(name string) string {
 		return ""
 	}
 	defer r.Close()
-	f, err := r.Open(".ssh/gripen_deploy.pub")
+	// Non-blocking, and only a regular file: a FIFO here would hang root.
+	f, err := r.OpenFile(".ssh/gripen_deploy.pub", os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return ""
 	}
 	defer f.Close()
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		return ""
+	}
 	b, _ := io.ReadAll(io.LimitReader(f, 512))
 	k := strings.TrimSpace(string(b))
 	if !strings.HasPrefix(k, "ssh-ed25519 ") || strings.ContainsAny(k, "\n\r") {
@@ -812,13 +932,39 @@ func (s *Server) releaseLog(w http.ResponseWriter, r *http.Request) {
 		reply(w, nil, errNotFound)
 		return
 	}
-	b, err := os.ReadFile(filepath.Join(StateDir, "logs", name, id+".log"))
+	f, err := os.Open(filepath.Join(StateDir, "logs", name, id+".log"))
 	if err != nil {
 		reply(w, nil, errors.New("no log kept for this release"))
 		return
 	}
+	defer f.Close()
+	// Logs from before the cap can be any size: send the last 8 MB.
+	if fi, err := f.Stat(); err == nil && fi.Size() > maxLog {
+		f.Seek(-maxLog, io.SeekEnd)
+	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Write(b)
+	io.Copy(w, f)
+}
+
+// BuildExec is the body of `gripen _build`, started by runBuild's systemd-run
+// as the site user: it reads the environment and command from stdin, points
+// stdin at /dev/null, and becomes /bin/sh -c COMMAND.
+func BuildExec() error {
+	if os.Geteuid() == 0 {
+		return errors.New("_build must not run as root")
+	}
+	var spec buildSpec
+	if err := json.NewDecoder(io.LimitReader(os.Stdin, 4<<20)).Decode(&spec); err != nil {
+		return fmt.Errorf("reading build spec: %w", err)
+	}
+	null, err := os.Open(os.DevNull)
+	if err != nil {
+		return err
+	}
+	if err := syscall.Dup3(int(null.Fd()), 0, 0); err != nil {
+		return err
+	}
+	return syscall.Exec("/bin/sh", []string{"sh", "-c", spec.Cmd}, spec.Env)
 }
 
 // ExtractFD is the body of `gripen _extract DEST`, run as the site user with

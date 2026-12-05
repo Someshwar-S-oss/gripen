@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/xml"
@@ -12,7 +13,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os/exec"
 	"regexp"
 	"slices"
 	"strconv"
@@ -30,7 +30,6 @@ type dbTarget struct {
 	Engine string // mariadb, postgresql or sqlite
 	Name   string // database name, or site name for sqlite
 	Path   string // sqlite: file inside the site
-	pw     string
 }
 
 func (t dbTarget) URL() string {
@@ -76,7 +75,6 @@ func (s *Server) target(w http.ResponseWriter, r *http.Request) (dbTarget, bool)
 			s.back(w, r, "/databases", err.Error())
 			return t, false
 		}
-		t.pw = d.Password
 		return t, true
 	}
 	http.NotFound(w, r)
@@ -84,22 +82,35 @@ func (s *Server) target(w http.ResponseWriter, r *http.Request) (dbTarget, bool)
 }
 
 // MariaDB and PostgreSQL are queried with their own command-line clients,
-// connecting as the database's user (the same clients export and import
-// use), so the panel carries no SQL drivers. MariaDB answers in XML, which
+// which root runs as an unprivileged user and which connect as the
+// database's own user (export and import use the same path), so the panel
+// carries no SQL drivers and runs no programs. MariaDB answers in XML, which
 // marks NULL explicitly; psql answers in CSV with a random NULL marker.
 
 var reReturnsRows = regexp.MustCompile(`(?is)^\s*(select|show|describe|desc|explain|with|values|table|pragma|returning)\b|\breturning\b`)
 
 const maxRows = 500
 
-func cliCmd(ctx context.Context, t dbTarget, args ...string) *exec.Cmd {
-	name := "psql"
-	if t.Engine == api.EngineMariaDB {
-		name = "mariadb"
+// client runs the database's command-line client through root, which runs
+// it unprivileged (the clients obey backslash commands such as \! found in
+// their input). body is the client's stdin; the response body its stdout.
+func (s *Server) client(ctx context.Context, r *http.Request, t dbTarget, mode string, q url.Values, body io.Reader) (*http.Response, error) {
+	if q == nil {
+		q = url.Values{}
 	}
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "MYSQL_PWD=" + t.pw, "PGPASSWORD=" + t.pw, "HOME=/nonexistent", "LANG=C.UTF-8"}
-	return cmd
+	q.Set("mode", mode)
+	return s.root.Raw(ctx, actor(r), "POST", "/dbclient/"+t.Engine+"/"+t.Name+"?"+q.Encode(), body)
+}
+
+// clientErr is the client's failure, read from the trailer once the body
+// has been read to the end.
+func clientErr(resp *http.Response) error {
+	v := resp.Trailer.Get(api.ClientErrTrailer)
+	if v == "" {
+		return nil
+	}
+	b, _ := base64.StdEncoding.DecodeString(v)
+	return errors.New(string(b))
 }
 
 func (s *Server) runQuery(ctx context.Context, r *http.Request, t dbTarget, q string, write bool) (api.QueryResult, error) {
@@ -111,34 +122,28 @@ func (s *Server) runQuery(ctx context.Context, r *http.Request, t dbTarget, q st
 		return res, err
 	}
 	rowsQ := reReturnsRows.MatchString(q)
-	var cmd *exec.Cmd
+	params := url.Values{}
 	var null string
 	if t.Engine == api.EngineMariaDB {
 		if !rowsQ {
 			// The newline ends a trailing "-- comment" before our statement.
 			q = strings.TrimRight(q, "; \t\r\n") + "\n;\nSELECT ROW_COUNT() AS n"
 		}
-		cmd = cliCmd(ctx, t, "--no-defaults", "-h", "127.0.0.1", "-u", t.Name, "--default-character-set=utf8mb4", "--xml", "--binary-as-hex", t.Name)
 	} else {
 		b := make([]byte, 12)
 		rand.Read(b)
 		null = "NULL-" + hex.EncodeToString(b)
-		args := []string{"-X", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", t.Name, "-d", t.Name, "--csv", "-P", "null=" + null}
+		params.Set("null", null)
 		if rowsQ {
-			args = append(args, "-q") // no command tag after the rows
+			params.Set("rows", "1")
 		}
-		cmd = cliCmd(ctx, t, args...)
 	}
-	cmd.Stdin = strings.NewReader(q)
-	var stderr tailBuffer
-	cmd.Stderr = &stderr
-	out, err := cmd.StdoutPipe()
-	if err == nil {
-		err = cmd.Start()
-	}
+	resp, err := s.client(ctx, r, t, "query", params, strings.NewReader(q))
 	if err != nil {
 		return api.QueryResult{}, err
 	}
+	defer resp.Body.Close()
+	out := resp.Body
 	var res api.QueryResult
 	var perr error
 	switch {
@@ -153,16 +158,15 @@ func (s *Server) runQuery(ctx context.Context, r *http.Request, t dbTarget, q st
 		res.Affected = parseTag(out)
 	}
 	if res.Truncated {
-		cmd.Process.Kill()
+		return res, perr // closing the body stops the client
 	}
 	io.Copy(io.Discard, out)
-	if err := cmd.Wait(); err != nil && !res.Truncated {
-		msg := stderr.String()
+	if err := clientErr(resp); err != nil {
+		msg := err.Error()
 		if i := strings.LastIndex(msg, "ERROR"); i >= 0 {
 			msg = msg[i:] // mariadb echoes the failing statement first
 		}
-		msg = strings.TrimSpace(reCLIPrefix.ReplaceAllString(msg, ""))
-		if msg == "" {
+		if msg = strings.TrimSpace(reCLIPrefix.ReplaceAllString(msg, "")); msg == "" {
 			msg = err.Error()
 		}
 		return api.QueryResult{}, errors.New(msg)
@@ -432,22 +436,6 @@ func (s *Server) queryFrag(w http.ResponseWriter, r *http.Request) {
 	s.frag(w, "query-result", map[string]any{"R": res, "Err": errStr(err), "Took": time.Since(start).Round(time.Millisecond).String()})
 }
 
-func dumpCmd(ctx context.Context, t dbTarget, restore bool) *exec.Cmd {
-	var cmd *exec.Cmd
-	switch {
-	case t.Engine == api.EngineMariaDB && restore:
-		cmd = exec.CommandContext(ctx, "mariadb", "-h", "127.0.0.1", "-u", t.Name, t.Name)
-	case t.Engine == api.EngineMariaDB:
-		cmd = exec.CommandContext(ctx, "mariadb-dump", "-h", "127.0.0.1", "-u", t.Name, "--single-transaction", "--no-tablespaces", "--routines", "--triggers", t.Name)
-	case restore:
-		cmd = exec.CommandContext(ctx, "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", t.Name, "-d", t.Name)
-	default:
-		cmd = exec.CommandContext(ctx, "pg_dump", "-h", "127.0.0.1", "-U", t.Name, "--no-owner", "--no-privileges", t.Name)
-	}
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "MYSQL_PWD=" + t.pw, "PGPASSWORD=" + t.pw, "HOME=/nonexistent", "LANG=C.UTF-8"}
-	return cmd
-}
-
 func (s *Server) exportDB(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.target(w, r)
 	if !ok {
@@ -460,12 +448,15 @@ func (s *Server) exportDB(w http.ResponseWriter, r *http.Request) {
 		s.pipe(w, r, "GET", "/sites/"+t.Name+"/sqlite/dump?path="+url.QueryEscape(t.Path), nil)
 		return
 	}
-	cmd := dumpCmd(r.Context(), t, false)
-	cmd.Stdout = w
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		fmt.Fprintf(w, "\n-- gripen: export failed: %v %s\n", err, strings.ReplaceAll(stderr.String(), "\n", " "))
+	resp, err := s.client(r.Context(), r, t, "export", nil, nil)
+	if err == nil {
+		defer resp.Body.Close()
+		if _, err = io.Copy(w, resp.Body); err == nil {
+			err = clientErr(resp)
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(w, "\n-- gripen: export failed: %s\n", strings.ReplaceAll(err.Error(), "\n", " "))
 	}
 }
 
@@ -496,9 +487,12 @@ func (s *Server) importDB(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
 	defer cancel()
-	cmd := dumpCmd(ctx, t, true)
 	var out tailBuffer
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = part, &out, &out
-	err = cmd.Run()
+	resp, err := s.client(ctx, r, t, "import", nil, part)
+	if err == nil {
+		io.Copy(&out, resp.Body)
+		resp.Body.Close()
+		err = clientErr(resp)
+	}
 	s.frag(w, "op-result", map[string]any{"OK": err == nil, "Msg": "Import finished.", "Err": errStr(err), "Log": out.String()})
 }

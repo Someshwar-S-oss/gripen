@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -124,6 +125,49 @@ func TestRoutes(t *testing.T) {
 		if rec.Code != want {
 			t.Errorf("GET %s: %d, want %d", path, rec.Code, want)
 		}
+	}
+}
+
+func TestLimiter(t *testing.T) {
+	l := &limiter{m: map[string]*strike{}}
+	// Attempts are counted when taken, so a parallel burst stops at the limit.
+	n := 0
+	for range 20 {
+		if l.take("203.0.113.9") {
+			n++
+		}
+	}
+	if n != maxStrikes {
+		t.Errorf("burst got %d attempts, want %d", n, maxStrikes)
+	}
+	// One /64 is one client.
+	for i := range maxStrikes {
+		l.fail("2001:db8:1:2::"+strconv.Itoa(i+1), "test")
+	}
+	if !l.blocked("2001:db8:1:2:ffff::1") || l.blocked("2001:db8:1:3::1") {
+		t.Error("IPv6 should be limited per /64")
+	}
+	for i := range maxTOTPFails - 1 {
+		if l.totpFail() {
+			t.Fatalf("locked after %d wrong codes", i+1)
+		}
+	}
+	if !l.totpFail() || !l.totpLocked() {
+		t.Error("TOTP checks should lock after maxTOTPFails wrong codes")
+	}
+}
+
+// A site on the panel's host can set a same-named cookie with a narrower
+// path; the browser sends it first. It must not shadow the real session.
+func TestSessionCookieShadowing(t *testing.T) {
+	ss := &sessions{m: map[string]*session{}}
+	rec := httptest.NewRecorder()
+	ss.start(rec, "admin")
+	real := rec.Result().Cookies()[0].Value
+	r := httptest.NewRequest("GET", "/admin/", nil)
+	r.Header.Set("Cookie", cookieName+"=planted; "+cookieName+"="+real)
+	if s := ss.get(r); s == nil || s.user != "admin" {
+		t.Fatal("planted cookie shadowed the real session")
 	}
 }
 

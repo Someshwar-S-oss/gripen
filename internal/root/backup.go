@@ -372,9 +372,16 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
 	}
 	os.Chown(stage, u.uid, u.gid)
 	fmt.Fprintf(o, "Restoring %s backup from %s into release %s\n", man.Site, man.Created.Format(time.RFC1123), id)
-	tmp.Seek(0, io.SeekStart)
+	// The site user gets a read-only descriptor: root reads the dumps from
+	// this file again afterwards.
+	ro, err := os.Open(tmp.Name())
+	if err != nil {
+		o.fail("%v", err)
+		return
+	}
+	defer ro.Close()
 	ctx := context.WithoutCancel(r.Context())
-	if err := runAs(ctx, u, base, []string{"PATH=/usr/bin:/bin"}, o, []*os.File{tmp}, "/proc/self/exe", "_restore", dest, stage); err != nil {
+	if err := runAs(ctx, u, base, []string{"PATH=/usr/bin:/bin"}, o, []*os.File{ro}, "/proc/self/exe", "_restore", dest, stage); err != nil {
 		os.RemoveAll(dest)
 		os.RemoveAll(stage)
 		o.fail("extract failed: %v", err)
@@ -439,20 +446,17 @@ func (s *Server) importDump(ctx context.Context, f *os.File, entry, site string,
 			return nil
 		}))
 	}()
-	var cmd *exec.Cmd
-	if engine == api.EngineMariaDB {
-		cmd = exec.CommandContext(ctx, "mariadb", "--protocol=socket", name)
-	} else {
-		// As the database's own user, so restored objects stay owned by it.
-		cmd = exec.CommandContext(ctx, "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", name, "-d", name)
-		cmd.Env = append(os.Environ(), "PGPASSWORD="+rec.Password)
+	// The dump comes from an uploaded file: import it as the database's own
+	// user, with the client unprivileged (see runClient), never as root.
+	bin, args, err := clientArgs(&rec, "import", nil)
+	if err != nil {
+		return err
 	}
-	var stderr bytes.Buffer
-	cmd.Stdin, cmd.Stderr = pr, &stderr
-	err := cmd.Run()
+	var stderr tailWriter
+	err = runClient(ctx, &rec, bin, args, pr, io.Discard, &stderr)
 	pr.Close()
 	if err != nil {
-		return fmt.Errorf("importing %s: %v: %s", entry, err, strings.TrimSpace(stderr.String()))
+		return fmt.Errorf("importing %s: %v: %s", entry, err, strings.TrimSpace(string(stderr.b)))
 	}
 	fmt.Fprintf(o, "Imported %s into %s.\n", entry, name)
 	return nil

@@ -132,6 +132,10 @@ func ValidSQLitePath(p string) bool {
 	return top == "shared" || top == "current" || top == "home"
 }
 
+// ClientErrTrailer carries a database client's stderr (base64) when it
+// failed; root's client stream sends it after the output.
+const ClientErrTrailer = "X-Client-Error"
+
 // QueryResult is a result set for the database browser. A nil cell is NULL.
 type QueryResult struct {
 	Columns   []string    `json:"columns"`

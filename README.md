@@ -67,48 +67,58 @@ Most self-hosted panels assume a big machine and a container runtime. Gripen is 
 
 Any provider works: AWS, Azure, Google Cloud, DigitalOcean, Hetzner, Linode, Vultr, Oracle Cloud, or your own hardware. If your provider has a cloud firewall (security groups, network security groups, firewall rules), allow TCP 80 and 443 there too.
 
-Build the binary on any machine with Go 1.27+:
+On the server, run:
 
 ```sh
-git clone https://github.com/OWNER/gripen.git && cd gripen
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o gripen ./cmd/gripen
+curl -fsSL https://github.com/Someshwar-S-oss/gripen/releases/latest/download/install.sh | sudo sh
 ```
 
-Copy it to the server and install:
-
-```sh
-scp gripen root@your-server:/tmp/
-ssh root@your-server /tmp/gripen install --domain panel.example.com
-```
-
-The installer sets up Caddy and the Gripen services, then prints a one-time setup link. Open it to create your admin account and connect an authenticator app.
+The script downloads the binary for your CPU, checks its checksum and asks for the panel's domain. It then installs Caddy and the Gripen services and prints a one-time setup link. Open it to create your admin account and connect an authenticator app. To skip the questions, use `sudo env GRIPEN_DOMAIN=panel.example.com sh`. Running the script again later upgrades Gripen in place.
 
 Then open **`https://panel.example.com/admin/`**. Each site is reachable on its own domains and at `https://panel.example.com/<site-name>/`.
 
 > [!TIP]
-> Use a hostname dedicated to the panel (such as `panel.example.com`) and give your sites their own domains. Pages on the same hostname share a browser origin with the panel.
+> Give each site its own domain for production. On the panel's address (`https://panel.example.com/<site>/`) sites run sandboxed, so they can't reach the panel: JavaScript there can't use cookies, `localStorage` or service workers, and requests to the site's own API need CORS. On their own domains, sites run without these limits.
 
 <details>
 <summary>No domain yet?</summary>
 
-Install without `--domain` and the panel is served on `https://<server-ip>:2610/admin/` with a self-signed certificate. Check that the fingerprint your browser shows matches the one printed by the installer. You can add a domain later under **Settings → Server address**.
+Leave the domain empty when the script asks. The panel is then served on `https://<server-ip>:2610/admin/` with a self-signed certificate. Check that the fingerprint your browser shows matches the one printed by the installer, and pass it once to the CLI with `gripen link --pin <fingerprint>`. You can add a domain later under **Settings → Server address**.
 </details>
 
 ## Deploy from your computer or CI
 
-Create a deploy token on the site's page, then:
+Install the `gripen` command:
 
 ```sh
-export GRIPEN_TOKEN=gpn_…
-gripen deploy --url https://panel.example.com/admin --site shop-api ./dist
+curl -fsSL https://github.com/Someshwar-S-oss/gripen/releases/latest/download/install.sh | sh     # macOS, Linux
+```
 
+```powershell
+irm https://github.com/Someshwar-S-oss/gripen/releases/latest/download/install.ps1 | iex        # Windows
+```
+
+Create a deploy token on the site's page, then link your project folder to the site once:
+
+```sh
+cd my-shop-api
+gripen link                    # asks for the panel URL, the site and the token
+gripen link --dir dist         # also make `gripen deploy` upload ./dist by default
+```
+
+`gripen link` writes a `.gripen.json` with the panel URL and site name. Commit it: it holds no secrets. The token is stored in your user config folder, one per panel and site, so each repository deploys to its own server and site and you never switch environment variables. From anywhere inside the project:
+
+```sh
+gripen deploy                                   # upload the project (or its --dir) and go live
 gripen deploy --stage ./dist                    # upload without going live
-gripen deploy --at "2026-12-24 03:00" ./dist    # go live at a set time
+gripen deploy --at "2026-12-24 03:00"           # go live at a set time
 gripen build                                    # build the site's Git branch on the server
 gripen rollback                                 # back to the previous release
 gripen releases                                 # list releases
 gripen logs -n 100                              # recent app logs
 ```
+
+In CI, set the `GRIPEN_TOKEN` secret; the committed `.gripen.json` supplies the rest. Flags (`--url`, `--site`) override the file, and `GRIPEN_URL` / `GRIPEN_SITE` are used when there is no file.
 
 `.git`, `node_modules`, `.venv` and `.env*` are left out of uploads. Your site's install command (e.g. `npm ci --omit=dev`) runs on the server. A token can only act on its own site.
 
@@ -150,9 +160,19 @@ The UI lives in [`internal/web/ui`](internal/web/ui) (Vite + Preact). Its build 
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
 
+### Releases
+
+Pushing a tag such as `v0.7.0` runs [`.github/workflows/release.yml`](.github/workflows/release.yml). It builds the binaries for Linux, macOS and Windows and publishes them as a GitHub release, together with `SHA256SUMS` and the install scripts. To build one yourself:
+
+```sh
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o gripen ./cmd/gripen
+```
+
 ### Signed updates
 
-Builds can update themselves from your own release server:
+To let servers update themselves from the GitHub releases, create a key with `gripen keygen`. Store the key file's contents as the repository secret `GRIPEN_SIGNING_KEY` and the printed public key as the variable `GRIPEN_UPDATE_KEY`. The release workflow then signs every release.
+
+You can also publish updates from your own server:
 
 ```sh
 gripen keygen release.key                        # prints the public key

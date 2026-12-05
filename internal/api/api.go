@@ -133,6 +133,18 @@ var (
 	reBranch = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,100}$`)
 )
 
+// InternalHost reports outbound targets no setting should point at: the
+// cloud metadata service (169.254.169.254 and the rest of link-local),
+// unspecified and multicast addresses.
+func InternalHost(h string) bool {
+	h = strings.TrimSuffix(strings.ToLower(strings.Trim(h, "[]")), ".")
+	if h == "metadata.google.internal" || h == "metadata" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && (ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast())
+}
+
 func ValidName(n string) bool       { return reName.MatchString(n) && !strings.HasSuffix(n, "-") }
 func ValidReleaseID(id string) bool { return reRelID.MatchString(id) }
 func ValidRuntime(r string) bool    { return reRuntime.MatchString(r) }
@@ -221,6 +233,9 @@ func (s *Site) Normalize() error {
 		if !reRepo.MatchString(s.Repo) || strings.Contains(s.Repo, "..") {
 			return errors.New("repository must look like https://github.com/you/app or git@github.com:you/app.git")
 		}
+		if InternalHost(repoHost(s.Repo)) {
+			return errors.New("repository host can't be a link-local or metadata address")
+		}
 		if s.Branch == "" {
 			s.Branch = "main"
 		}
@@ -253,6 +268,9 @@ func (s *Site) Normalize() error {
 		if err != nil || perr != nil || p < 1 || p > 65535 || (net.ParseIP(host) == nil && !ValidDomain(host) && host != "localhost") {
 			return errors.New("upstream must be host:port, e.g. 127.0.0.1:8080")
 		}
+		if InternalHost(host) {
+			return errors.New("upstream can't be a link-local or metadata address")
+		}
 		s.Upstream = net.JoinHostPort(host, port)
 		s.Runtime, s.StartCmd, s.InstallCmd, s.PublicDir, s.SPA, s.Port = "", "", "", "", false, 0
 		s.Repo, s.Branch, s.AutoDeploy, s.ZeroDowntime, s.HealthPath = "", "", "", false, ""
@@ -260,6 +278,20 @@ func (s *Site) Normalize() error {
 		return errors.New("unknown site type")
 	}
 	return nil
+}
+
+// repoHost is the host part of a repository URL that matched reRepo.
+func repoHost(repo string) string {
+	if rest, ok := strings.CutPrefix(repo, "git@"); ok {
+		h, _, _ := strings.Cut(rest, ":")
+		return h
+	}
+	rest := strings.TrimPrefix(repo, "https://")
+	h, _, _ := strings.Cut(rest, "/")
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		return host
+	}
+	return h
 }
 
 func ValidateEnv(env map[string]string) error {

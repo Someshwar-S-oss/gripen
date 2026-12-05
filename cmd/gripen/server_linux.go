@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"gripen/internal/api"
@@ -71,6 +73,13 @@ func server(cmd string, args []string) error {
 			return errors.New("usage: gripen _extract DEST")
 		}
 		return root.ExtractFD(args[0])
+	case "_build": // internal: started by gripen-root's systemd-run as the site user, spec on stdin
+		return root.BuildExec()
+	case "_webstate": // internal: run by install/admin-reset as the gripen user
+		if len(args) != 1 {
+			return errors.New("usage: gripen _webstate init|reset")
+		}
+		return webState(args[0])
 	}
 	return fmt.Errorf("unknown command %q (see gripen help)", cmd)
 }
@@ -220,23 +229,14 @@ func install(args []string) error {
 	}
 
 	step("Creating the panel certificate")
-	certFile, _, err := web.EnsureCert(webDir)
-	if err != nil {
-		return err
-	}
-	pin, err := web.CertPin(certFile)
-	if err != nil {
-		return err
-	}
-	token := ""
-	if !web.HasAdmin(webDir) {
-		if token, err = web.NewSetupToken(webDir); err != nil {
-			return err
-		}
-	}
 	if err := chownTree(webDir, uid, gid); err != nil {
 		return err
 	}
+	ws, err := asWebUser(uid, gid, "init")
+	if err != nil {
+		return err
+	}
+	pin, token := ws.Pin, ws.Token
 
 	// Caddy reaches the panel over gripen-web's socket, whose directory
 	// belongs to the gripen group.
@@ -278,14 +278,19 @@ func adminReset() error {
 	}
 	uid, _ := strconv.Atoi(u.Uid)
 	gid, _ := strconv.Atoi(u.Gid)
-	token, err := web.ResetAdmin(webDir)
-	if err != nil {
+	// Stopped first, so the running panel can't write its old state back.
+	if err := sh("systemctl", "stop", "gripen-web"); err != nil {
 		return err
 	}
 	if err := chownTree(webDir, uid, gid); err != nil {
 		return err
 	}
-	if err := sh("systemctl", "restart", "gripen-web"); err != nil {
+	ws, err := asWebUser(uid, gid, "reset")
+	if err != nil {
+		return err
+	}
+	token := ws.Token
+	if err := sh("systemctl", "start", "gripen-web"); err != nil {
 		return err
 	}
 	var p api.Panel
@@ -360,11 +365,76 @@ func copyFile(src, dst string) error {
 	return os.Rename(tmp, dst)
 }
 
+// chownTree hands dir to the gripen user (files from older versions may be
+// root's). gripen-web owns dir and may be compromised, so the walk goes
+// through os.Root: a directory swapped for a symlink mid-walk can't lead
+// root's chown outside dir.
 func chownTree(dir string, uid, gid int) error {
-	return filepath.WalkDir(dir, func(p string, _ fs.DirEntry, err error) error {
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	return fs.WalkDir(r.FS(), ".", func(p string, _ fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		return os.Lchown(p, uid, gid)
+		return r.Lchown(p, uid, gid)
 	})
+}
+
+// webStateResult is what `gripen _webstate` reports back to root.
+type webStateResult struct {
+	Pin   string `json:"pin,omitempty"`
+	Token string `json:"token,omitempty"`
+}
+
+// asWebUser runs `gripen _webstate OP` as the gripen user, so root never
+// creates or rewrites files in the directory gripen-web owns (a planted
+// symlink there would otherwise redirect root's write).
+func asWebUser(uid, gid int, op string) (webStateResult, error) {
+	var res webStateResult
+	cmd := exec.Command(binPath, "_webstate", op)
+	cmd.Dir = webDir
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + webDir}
+	cmd.Stderr = os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid), Groups: []uint32{}}}
+	out, err := cmd.Output()
+	if err != nil {
+		return res, fmt.Errorf("gripen _webstate %s: %w", op, err)
+	}
+	return res, json.Unmarshal(out, &res)
+}
+
+// webState is the body of `gripen _webstate`: init makes the panel
+// certificate and, without an admin, a setup token; reset removes the admin
+// and makes a setup token.
+func webState(op string) error {
+	if os.Geteuid() == 0 {
+		return errors.New("_webstate must not run as root")
+	}
+	var res webStateResult
+	switch op {
+	case "init":
+		certFile, _, err := web.EnsureCert(webDir)
+		if err != nil {
+			return err
+		}
+		if res.Pin, err = web.CertPin(certFile); err != nil {
+			return err
+		}
+		if !web.HasAdmin(webDir) {
+			if res.Token, err = web.NewSetupToken(webDir); err != nil {
+				return err
+			}
+		}
+	case "reset":
+		var err error
+		if res.Token, err = web.ResetAdmin(webDir); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("unknown _webstate op %q", op)
+	}
+	return json.NewEncoder(os.Stdout).Encode(res)
 }

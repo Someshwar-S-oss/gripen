@@ -19,6 +19,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -224,6 +225,7 @@ func securityHeaders(h http.Handler) http.Handler {
 		hd.Set("X-Content-Type-Options", "nosniff")
 		hd.Set("Referrer-Policy", "no-referrer")
 		hd.Set("Cross-Origin-Opener-Policy", "same-origin")
+		hd.Set("Cross-Origin-Resource-Policy", "same-origin") // sandboxed site pages can't embed panel responses
 		hd.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 		if !strings.HasPrefix(r.URL.Path, Base+"/assets/") && r.URL.Path != Base+"/logo.svg" {
 			hd.Set("Cache-Control", "no-store")
@@ -266,9 +268,13 @@ func (ss *sessions) start(w http.ResponseWriter, user string) {
 	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: tok, Path: Base, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 }
 
+// get finds the session among every cookie of our name: a site served on the
+// panel's host can set a same-named cookie with a narrower path, which the
+// browser sends first. Such a cookie never names a live session, so it is
+// skipped instead of shadowing the real one.
 func (ss *sessions) get(r *http.Request) *session {
-	c, err := r.Cookie(cookieName)
-	if err != nil {
+	cs := r.CookiesNamed(cookieName)
+	if len(cs) == 0 {
 		return nil
 	}
 	ss.mu.Lock()
@@ -279,19 +285,21 @@ func (ss *sessions) get(r *http.Request) *session {
 			delete(ss.m, k)
 		}
 	}
-	s := ss.m[c.Value]
-	if s != nil {
-		s.seen = now
+	for _, c := range cs {
+		if s := ss.m[c.Value]; s != nil {
+			s.seen = now
+			return s
+		}
 	}
-	return s
+	return nil
 }
 
 func (ss *sessions) end(w http.ResponseWriter, r *http.Request) {
-	if c, err := r.Cookie(cookieName); err == nil {
-		ss.mu.Lock()
+	ss.mu.Lock()
+	for _, c := range r.CookiesNamed(cookieName) {
 		delete(ss.m, c.Value)
-		ss.mu.Unlock()
 	}
+	ss.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: Base, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})
 }
 
@@ -336,8 +344,23 @@ type strike struct {
 }
 
 type limiter struct {
-	mu sync.Mutex
-	m  map[string]*strike
+	mu   sync.Mutex
+	m    map[string]*strike
+	totp strike // wrong authenticator codes after a correct password, any source
+}
+
+// maxTOTPFails wrong codes behind a correct password, from anywhere, lock
+// sign-in for strikeTTL: someone has the password and is guessing codes.
+const maxTOTPFails = 10
+
+// limitKey groups IPv6 clients by /64, which is what one host usually gets.
+func limitKey(ip string) string {
+	a, err := netip.ParseAddr(ip)
+	if err != nil || a.Unmap().Is4() {
+		return ip
+	}
+	p, _ := a.Prefix(64)
+	return p.String()
 }
 
 func clientIP(r *http.Request) string {
@@ -353,36 +376,95 @@ func clientIP(r *http.Request) string {
 	return h
 }
 
-func (l *limiter) blocked(ip string) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	st := l.m[ip]
+// blockedLocked must be called with l.mu held.
+func (l *limiter) blockedLocked(k string) bool {
+	st := l.m[k]
 	if st != nil && time.Since(st.first) > strikeTTL {
-		delete(l.m, ip)
+		delete(l.m, k)
 		return false
 	}
 	return st != nil && st.n >= maxStrikes
 }
 
-// fail records a failure. The log line is what fail2ban will match.
-func (l *limiter) fail(ip, what string) {
-	log.Printf("auth failure: %s from %s", what, ip)
+func (l *limiter) blocked(ip string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.m) > 10000 { // ponytail: crude memory cap under a distributed attack
-		clear(l.m)
+	return l.blockedLocked(limitKey(ip))
+}
+
+// countLocked adds a strike; call with l.mu held.
+func (l *limiter) countLocked(k string) {
+	if len(l.m) > 10000 { // under a distributed attack: drop what's expired, then what isn't blocking
+		for key, st := range l.m {
+			if time.Since(st.first) > strikeTTL || st.n < maxStrikes {
+				delete(l.m, key)
+			}
+		}
 	}
-	st := l.m[ip]
+	st := l.m[k]
 	if st == nil {
 		st = &strike{first: time.Now()}
-		l.m[ip] = st
+		l.m[k] = st
 	}
 	st.n++
 }
 
+// take reserves a password attempt. It counts up front, so a burst of
+// parallel requests can't all pass the check while bcrypt is still busy;
+// a successful sign-in calls reset.
+func (l *limiter) take(ip string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	k := limitKey(ip)
+	if l.blockedLocked(k) {
+		return false
+	}
+	l.countLocked(k)
+	return true
+}
+
+// note logs a failure already counted by take. The log line is what
+// fail2ban matches.
+func (l *limiter) note(ip, what string) { log.Printf("auth failure: %s from %s", what, ip) }
+
+// fail logs and counts a failure (for checks that don't use take).
+func (l *limiter) fail(ip, what string) {
+	l.note(ip, what)
+	l.mu.Lock()
+	l.countLocked(limitKey(ip))
+	l.mu.Unlock()
+}
+
 func (l *limiter) reset(ip string) {
 	l.mu.Lock()
-	delete(l.m, ip)
+	delete(l.m, limitKey(ip))
+	l.mu.Unlock()
+}
+
+// totpLocked says whether code checks are suspended; totpFail counts one
+// wrong code after a correct password and reports whether that locked it.
+func (l *limiter) totpLocked() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if time.Since(l.totp.first) > strikeTTL {
+		l.totp = strike{}
+	}
+	return l.totp.n >= maxTOTPFails
+}
+
+func (l *limiter) totpFail() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.totp.n == 0 || time.Since(l.totp.first) > strikeTTL {
+		l.totp = strike{first: time.Now()}
+	}
+	l.totp.n++
+	return l.totp.n == maxTOTPFails
+}
+
+func (l *limiter) totpReset() {
+	l.mu.Lock()
+	l.totp = strike{}
 	l.mu.Unlock()
 }
 

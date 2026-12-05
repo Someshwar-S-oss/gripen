@@ -77,6 +77,7 @@ func Serve(sock, webUser string) error {
 		return err
 	}
 	ensureCaddyMain()
+	ensureWebUnit()
 	s.mu.Lock()
 	if s.fw.Enabled {
 		if err := applyFirewall(s.fw); err != nil {
@@ -92,8 +93,24 @@ func Serve(sock, webUser string) error {
 	if err := applyCaddy(s.list(), s.panel); err != nil {
 		log.Printf("caddy: %v", err) // keep serving; the panel shows the error on the next change
 	}
+	var static []string
+	for _, st := range s.sites {
+		if st.Type == api.TypeStatic {
+			static = append(static, st.Name)
+		}
+	}
 	s.save()
 	s.mu.Unlock()
+	// Static releases that went live before sealing existed get sealed now;
+	// one that can't be is taken offline rather than served.
+	for _, name := range static {
+		if cur := filepath.Base(readlink(siteDir(name), "current")); api.ValidReleaseID(cur) {
+			if err := sealRelease(name, cur); err != nil {
+				os.Remove(filepath.Join(siteDir(name), "current"))
+				s.event(name, false, "Release %s taken offline: %v", cur, err)
+			}
+		}
+	}
 	go s.scheduler()
 
 	os.Remove(sock)
@@ -209,6 +226,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /db/install/{engine}", s.dbInstall)
 	mux.HandleFunc("GET /db/{engine}/{name}", s.dbCreds)
 	mux.HandleFunc("DELETE /db/{engine}/{name}", s.dbDrop)
+	mux.HandleFunc("POST /dbclient/{engine}/{name}", s.dbClient)
 	mux.HandleFunc("GET /sites/{name}/sqlite", s.sqliteFiles)
 	mux.HandleFunc("POST /sites/{name}/sqlite", s.sqliteQuery)
 	mux.HandleFunc("GET /sites/{name}/sqlite/dump", s.sqliteDump)

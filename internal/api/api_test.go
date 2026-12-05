@@ -22,6 +22,10 @@ func TestNormalize(t *testing.T) {
 		"public dir escape":  {Name: "shop", Type: TypeStatic, Domains: []string{"a.com"}, PublicDir: "../../etc"},
 		"proxy no port":      {Name: "shop", Type: TypeProxy, Domains: []string{"a.com"}, Upstream: "127.0.0.1"},
 		"proxy injection":    {Name: "shop", Type: TypeProxy, Domains: []string{"a.com"}, Upstream: "a.com:80\n}"},
+		"proxy to metadata":  {Name: "shop", Type: TypeProxy, Domains: []string{"a.com"}, Upstream: "169.254.169.254:80"},
+		"proxy to v6 ll":     {Name: "shop", Type: TypeProxy, Domains: []string{"a.com"}, Upstream: "[fe80::1]:80"},
+		"repo on metadata":   {Name: "shop", Type: TypeStatic, Domains: []string{"a.com"}, Repo: "https://169.254.169.254:80/x"},
+		"repo gcp metadata":  {Name: "shop", Type: TypeStatic, Domains: []string{"a.com"}, Repo: "git@metadata.google.internal:x"},
 	}
 	for name, s := range bad {
 		if err := s.Normalize(); err == nil {

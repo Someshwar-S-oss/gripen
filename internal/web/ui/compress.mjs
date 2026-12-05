@@ -12,7 +12,11 @@ function walk(dir) {
     const buf = readFileSync(p);
     if (buf.length < 512) continue;
     writeFileSync(p + ".br", brotliCompressSync(buf, { params: { [constants.BROTLI_PARAM_QUALITY]: 11 } }));
-    writeFileSync(p + ".gz", gzipSync(buf, { level: 9 }));
+    // zlib stamps the build OS into the gzip header (byte 9: 0x0a on Windows,
+    // 0x03 on Linux); pin it so the output is the same on every platform.
+    const gz = gzipSync(buf, { level: 9 });
+    gz[9] = 3;
+    writeFileSync(p + ".gz", gz);
   }
 }
 walk("dist");

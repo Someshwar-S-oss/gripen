@@ -45,10 +45,16 @@ From your laptop or CI (token from the site page):
   --at TIME      deploy/build/rollback: go live at TIME, e.g. 2026-12-24T03:00:00Z
                  or "2026-12-24 03:00" (your local time)
 
+  gripen link     [flags]             connect this folder to a site: writes .gripen.json
+                                      here and stores the token for you
   --url  panel URL, e.g. https://panel.example.com/admin  (env GRIPEN_URL)
   --site site name                                        (env GRIPEN_SITE)
   --pin  certificate SHA-256, only for a self-signed panel (env GRIPEN_PIN)
+  --dir  link: the folder deploy uploads by default, e.g. dist
   token                                                   (env GRIPEN_TOKEN)
+
+  Flags win, then the nearest .gripen.json, then the environment. The token
+  stored by gripen link wins over GRIPEN_TOKEN, which is meant for CI.
 
 On the server, as root:
   gripen install [--domain NAME]    install Caddy, both services and the panel
@@ -73,6 +79,8 @@ func main() {
 	switch cmd {
 	case "deploy", "build", "rollback", "cancel", "releases", "logs":
 		err = client(cmd, args)
+	case "link":
+		err = link(args)
 	case "keygen":
 		err = keygen(args)
 	case "sign":
@@ -91,10 +99,14 @@ func main() {
 }
 
 func client(cmd string, args []string) error {
+	proj, projDir, err := findProject()
+	if err != nil {
+		return err
+	}
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
-	panel := fs.String("url", os.Getenv("GRIPEN_URL"), "panel URL")
-	site := fs.String("site", os.Getenv("GRIPEN_SITE"), "site name")
-	pin := fs.String("pin", os.Getenv("GRIPEN_PIN"), "panel certificate SHA-256")
+	panel := fs.String("url", firstSet(proj.URL, os.Getenv("GRIPEN_URL")), "panel URL")
+	site := fs.String("site", firstSet(proj.Site, os.Getenv("GRIPEN_SITE")), "site name")
+	pin := fs.String("pin", firstSet(proj.Pin, os.Getenv("GRIPEN_PIN")), "panel certificate SHA-256")
 	all := fs.Bool("all", false, "deploy: also upload node_modules, .venv and .env files")
 	n := fs.Int("n", 200, "logs: number of lines")
 	stage := fs.Bool("stage", false, "stage the release without going live")
@@ -111,15 +123,18 @@ func client(cmd string, args []string) error {
 	case *stage:
 		q = "?stage=1"
 	}
-	token := os.Getenv("GRIPEN_TOKEN")
 	var missing []string
-	for k, v := range map[string]string{"--url": *panel, "--site": *site, "GRIPEN_TOKEN": token} {
+	for k, v := range map[string]string{"--url": *panel, "--site": *site} {
 		if v == "" {
 			missing = append(missing, k)
 		}
 	}
 	if len(missing) > 0 {
-		return fmt.Errorf("missing %s (see gripen help)", strings.Join(missing, ", "))
+		return fmt.Errorf("missing %s: run gripen link in your project, or see gripen help", strings.Join(missing, ", "))
+	}
+	token := firstSet(storedToken(*panel, *site), os.Getenv("GRIPEN_TOKEN"))
+	if token == "" {
+		return fmt.Errorf("no deploy token for %s on %s: run gripen link, or set GRIPEN_TOKEN", *site, *panel)
 	}
 	hc := httpClient(*pin)
 	base := strings.TrimRight(*panel, "/") + "/api/sites/" + url.PathEscape(*site)
@@ -144,6 +159,9 @@ func client(cmd string, args []string) error {
 	switch cmd {
 	case "deploy":
 		dir := fs.Arg(0)
+		if dir == "" && proj.Dir != "" {
+			dir = filepath.Join(projDir, proj.Dir)
+		}
 		if dir == "" {
 			dir = "."
 		}

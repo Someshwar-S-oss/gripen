@@ -43,6 +43,8 @@ AmbientCapabilities=
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/var/lib/gripen/web
+NoExecPaths=/
+ExecPaths=/usr/local/bin/gripen -/lib -/lib64 -/usr/lib -/usr/lib64
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
@@ -72,6 +74,23 @@ func webPort() string {
 		return string(m[1])
 	}
 	return ""
+}
+
+// ensureWebUnit brings gripen-web's unit up to the current template after an
+// upgrade (keeping its port), so new sandboxing takes effect.
+func ensureWebUnit() {
+	old, err := os.ReadFile(WebUnitFile)
+	if err != nil {
+		return
+	}
+	listen := ""
+	if p := webPort(); p != "" {
+		listen = ":" + p
+	}
+	if want := WebUnit(listen); string(old) != want && writeAtomic(WebUnitFile, []byte(want), 0o644) == nil {
+		run("systemctl", "daemon-reload")
+		run("systemctl", "try-restart", "gripen-web")
+	}
 }
 
 func (s *Server) getPanel(w http.ResponseWriter, r *http.Request) {

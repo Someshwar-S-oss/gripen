@@ -315,7 +315,7 @@ func writeCaddyGlobal(content string) error {
 	if err := writeAtomic(CaddyGlobal, []byte(content), 0o644); err != nil {
 		return err
 	}
-	if err := run("caddy", "validate", "--config", CaddyMain, "--adapter", "caddyfile"); err != nil {
+	if err := caddyValidate(); err != nil {
 		writeAtomic(CaddyGlobal, old, 0o644)
 		return fmt.Errorf("caddy rejected the config: %w", err)
 	}

@@ -194,7 +194,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		s.render(w, r, "login", "Sign in", map[string]any{"SetUp": true, "Error": msg, "Name": r.PostFormValue("name")})
 	}
-	if s.lim.blocked(ip) {
+	if !s.lim.take(ip) {
 		fail("Too many failed attempts. Try again in 15 minutes.")
 		return
 	}
@@ -213,19 +213,29 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
 	if !pwOK || adm == nil {
-		s.lim.fail(ip, "bad password for "+fmt.Sprintf("%q", name))
+		s.lim.note(ip, "bad password for "+fmt.Sprintf("%q", name))
 		fail("Wrong username, password or code.")
+		return
+	}
+	if s.lim.totpLocked() {
+		s.lim.note(ip, "TOTP checks locked for "+fmt.Sprintf("%q", name))
+		fail("Too many failed attempts. Try again in 15 minutes.")
 		return
 	}
 	step, ok := totpCheck(adm.TOTP, code, adm.TOTPLast, time.Now())
 	if !ok {
-		s.lim.fail(ip, "bad TOTP code for "+fmt.Sprintf("%q", name))
+		s.lim.note(ip, "bad TOTP code for "+fmt.Sprintf("%q", name))
+		if s.lim.totpFail() {
+			s.alerts.alert("totp-lock", time.Hour, "⚠ Sign-in locked: wrong authenticator codes after a correct password",
+				fmt.Sprintf("%d wrong codes were sent with the correct password, most recently from %s. Sign-in is locked for 15 minutes. If this wasn't you, change your password.", maxTOTPFails, ip))
+		}
 		fail("Wrong username, password or code.")
 		return
 	}
 	adm.TOTPLast = step
 	s.store.save()
 	s.lim.reset(ip)
+	s.lim.totpReset()
 	s.sess.start(w, adm.Name)
 	http.Redirect(w, r, Base+"/", http.StatusSeeOther)
 }
@@ -325,7 +335,7 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 	fail := func(msg string) {
 		s.render(w, r, "account", "Account", map[string]any{"Pin": s.certPin, "Error": msg})
 	}
-	if s.lim.blocked(ip) {
+	if !s.lim.take(ip) {
 		fail("Too many failed attempts. Try again in 15 minutes.")
 		return
 	}
@@ -333,7 +343,7 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 	hash := []byte(s.store.st.Admin.Hash)
 	s.store.mu.Unlock()
 	if !checkPassword(hash, r.PostFormValue("current")) {
-		s.lim.fail(ip, "bad current password on password change")
+		s.lim.note(ip, "bad current password on password change")
 		fail("Current password is wrong.")
 		return
 	}
@@ -356,7 +366,7 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	s.store.mu.Unlock()
 	if !ok {
-		s.lim.fail(ip, "bad TOTP code on password change")
+		s.lim.note(ip, "bad TOTP code on password change")
 		fail("Authenticator code is wrong.")
 		return
 	}
@@ -364,6 +374,7 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 		fail(err.Error())
 		return
 	}
+	s.lim.reset(ip)
 	s.sess.endAll() // sign out every other browser
 	s.sess.start(w, sess.user)
 	s.flash(w, r, "Password changed. Other sessions were signed out.")

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -210,4 +211,80 @@ func TestCaddyMachineHost(t *testing.T) {
 	if strings.Contains(caddyConfig([]*api.Site{{Name: "b", Type: api.TypeProxy, Upstream: "127.0.0.1:9000"}}, false, api.Panel{}), "{") {
 		t.Error("a site without domains needs no block when there is no panel host")
 	}
+	// Every site served on the panel's host (3 paths + the host's own site)
+	// is sandboxed; the panel itself and the sites' own domains are not.
+	if n := strings.Count(c, "+Content-Security-Policy \"sandbox "); n != 4 {
+		t.Errorf("want 4 sandboxed site routes on the panel host, got %d:\n%s", n, c)
+	}
+	own, _, _ := strings.Cut(c[strings.Index(c, "api.example.com {"):], "\n}\n")
+	admin, _, _ := strings.Cut(c[strings.Index(c, "handle /admin/* {"):], "\n\t}\n")
+	if strings.Contains(own, "sandbox") || strings.Contains(admin, "sandbox") {
+		t.Errorf("own domains and /admin must not be sandboxed:\n%s", c)
+	}
+}
+
+func TestClientArgs(t *testing.T) {
+	maria := &dbRecord{Engine: api.EngineMariaDB, Name: "shop"}
+	pg := &dbRecord{Engine: api.EnginePostgres, Name: "shop"}
+	if bin, args, err := clientArgs(maria, "query", nil); err != nil || bin != "mariadb" || args[0] != "--no-defaults" || args[len(args)-1] != "shop" {
+		t.Errorf("mariadb query: %s %q %v", bin, args, err)
+	}
+	if _, _, err := clientArgs(pg, "query", url.Values{"null": {"x; \\! id"}}); err == nil {
+		t.Error("a NULL marker that isn't ours must be refused")
+	}
+	if _, args, err := clientArgs(pg, "query", url.Values{"null": {"NULL-0123456789abcdef01234567"}, "rows": {"1"}}); err != nil || args[len(args)-1] != "-q" {
+		t.Errorf("psql query: %q %v", args, err)
+	}
+	for _, d := range []*dbRecord{maria, pg} {
+		if _, _, err := clientArgs(d, "shell", nil); err == nil {
+			t.Errorf("%s: unknown mode accepted", d.Engine)
+		}
+	}
+}
+
+// TestSeal needs root (it chowns); run with sudo go test ./internal/root.
+func TestSeal(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	mk := func(links map[string]string) (string, string) {
+		rels := t.TempDir()
+		id := "20261205-120000"
+		rel := filepath.Join(rels, id)
+		os.MkdirAll(filepath.Join(rel, "dist", "sub"), 0o775)
+		os.WriteFile(filepath.Join(rel, "dist", "index.html"), []byte("hi"), 0o664)
+		os.Chown(filepath.Join(rel, "dist"), 1000, 1000)
+		for name, target := range links {
+			os.Symlink(target, filepath.Join(rel, name))
+		}
+		return rels, id
+	}
+	rels, id := mk(map[string]string{"dist/ok": "index.html", "dist/sub/up": "../index.html", "dangling": "missing"})
+	if err := sealIn(rels, id, 1000); err != nil {
+		t.Fatalf("clean release refused: %v", err)
+	}
+	fi, _ := os.Stat(filepath.Join(rels, id, "dist"))
+	if st := fi.Sys().(*syscall.Stat_t); st.Uid != 0 || fi.Mode().Perm()&0o022 != 0 {
+		t.Errorf("dist not sealed: uid %d mode %v", st.Uid, fi.Mode())
+	}
+	if fi, _ := os.Stat(rels); fi.Mode()&os.ModeSticky == 0 {
+		t.Error("releases/ should be sticky")
+	}
+	// The chain that fooled the extractor's lexical check: each link cleans
+	// to "." but climbs one directory.
+	for name, links := range map[string]map[string]string{
+		"absolute": {"dist/k": "/etc/passwd"},
+		"dotdot":   {"dist/k": "../../../etc/passwd"},
+		"chain":    {"s": ".", "t": "s/..", "u": "t/..", "dist/k": "../u/etc/passwd"},
+	} {
+		rels, id := mk(links)
+		if err := sealIn(rels, id, 1000); err == nil || !strings.Contains(err.Error(), "leads outside the release") {
+			t.Errorf("%s: escaping symlink not refused as such: %v", name, err)
+		}
+	}
+}
+
+// TestRoutes registers the routes: conflicting patterns panic in ServeMux.
+func TestRoutes(t *testing.T) {
+	(&Server{}).routes()
 }

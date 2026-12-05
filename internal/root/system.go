@@ -48,7 +48,7 @@ func ensureCaddyMain() {
 	}
 	if b, err := os.ReadFile(CaddyMain); err == nil && strings.HasPrefix(string(b), "# Managed by gripen") && string(b) != CaddyMainContent {
 		writeAtomic(CaddyMain, []byte(CaddyMainContent), 0o644)
-		if err := run("caddy", "validate", "--config", CaddyMain, "--adapter", "caddyfile"); err != nil {
+		if err := caddyValidate(); err != nil {
 			writeAtomic(CaddyMain, b, 0o644)
 			return
 		}
@@ -343,11 +343,32 @@ func wafBlock(mode string) string {
 // the gripen group, which caddy (and only caddy) is added to.
 const WebSock = "/run/gripen-web/web.sock"
 
+// sandboxHeaders go on every site response served from the panel's host.
+// That host is the panel's origin, and same-origin script could drive the
+// panel with the admin's session. The CSP sandbox (without allow-same-origin)
+// gives each such page an opaque origin of its own instead: it can run
+// scripts and forms, but its requests to /admin are cross-site, so the
+// SameSite=Strict session cookie isn't sent and CrossOriginProtection rejects
+// them. The cost: on HOST/NAME a site can't use cookies from JavaScript,
+// localStorage or service workers, and same-host fetches need CORS. On its
+// own domains it runs unrestricted. defer applies this after the app's own
+// headers, and + adds to (never replaces) the app's own policy.
+const sandboxHeaders = "\theader {\n" +
+	"\t\t+Content-Security-Policy \"sandbox allow-downloads allow-forms allow-modals allow-orientation-lock allow-pointer-lock allow-popups allow-popups-to-escape-sandbox allow-presentation allow-scripts allow-top-navigation-by-user-activation\"\n" +
+	"\t\t-Service-Worker-Allowed\n" +
+	"\t\t-Clear-Site-Data\n" +
+	"\t\tdefer\n" +
+	"\t}\n"
+
 // siteBody is the inside of a site block: static root, WAF, then the handler.
-// prefix is set when the site is served under https://HOST/NAME.
-func siteBody(b *strings.Builder, s *api.Site, waf bool, prefix string) {
+// prefix is set when the site is served under https://HOST/NAME; sandbox
+// when it is served from the panel's host at all.
+func siteBody(b *strings.Builder, s *api.Site, waf bool, prefix string, sandbox bool) {
 	if s.Type == api.TypeStatic {
 		fmt.Fprintf(b, "\troot * %s\n", filepath.Join(siteDir(s.Name), "current", s.PublicDir))
+	}
+	if sandbox {
+		b.WriteString(sandboxHeaders)
 	}
 	headers := "\t\t\theader_up X-Real-IP {client_ip}\n"
 	if prefix != "" {
@@ -395,7 +416,7 @@ func caddyConfig(sites []*api.Site, waf bool, panel api.Panel) string {
 			continue
 		}
 		fmt.Fprintf(&b, "\n# site: %s\n%s {\n\tencode zstd gzip\n", s.Name, strings.Join(doms, ", "))
-		siteBody(&b, s, waf, "")
+		siteBody(&b, s, waf, "", false)
 		b.WriteString("}\n")
 	}
 	if panel.Host == "" {
@@ -407,12 +428,12 @@ func caddyConfig(sites []*api.Site, waf bool, panel api.Panel) string {
 	for _, s := range sites {
 		p := "/" + s.Name
 		fmt.Fprintf(&b, "\tredir %s %s/\n\thandle_path %s/* {\n", p, p, p)
-		siteBody(&b, s, waf, p)
+		siteBody(&b, s, waf, p, true)
 		b.WriteString("\t}\n")
 	}
 	b.WriteString("\thandle {\n")
 	if rootSite != nil {
-		siteBody(&b, rootSite, waf, "")
+		siteBody(&b, rootSite, waf, "", true)
 	} else {
 		b.WriteString("\t\trespond \"Nothing here yet.\" 404\n")
 	}
@@ -432,7 +453,7 @@ func applyCaddy(sites []*api.Site, panel api.Panel) error {
 	if err := writeAtomic(CaddySites, content, 0o644); err != nil {
 		return err
 	}
-	if err := run("caddy", "validate", "--config", CaddyMain, "--adapter", "caddyfile"); err != nil {
+	if err := caddyValidate(); err != nil {
 		writeAtomic(CaddySites, old, 0o644)
 		return fmt.Errorf("caddy rejected the config: %w", err)
 	}

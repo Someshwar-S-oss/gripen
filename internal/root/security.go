@@ -27,12 +27,24 @@ var waf struct {
 	known, ok bool
 }
 
+// The WAF build of Caddy is downloaded from caddyserver.com, which builds it
+// on request, so there is no checksum to pin. Root never executes the caddy
+// binary itself: every check and validate runs as the caddy user, which is
+// what the binary runs as anyway.
+func caddyCmd(bin string, args ...string) *exec.Cmd {
+	return exec.Command("runuser", append([]string{"-u", "caddy", "--", bin}, args...)...)
+}
+
+func caddyValidate() error {
+	return run("runuser", "-u", "caddy", "--", "caddy", "validate", "--config", CaddyMain, "--adapter", "caddyfile")
+}
+
 // wafAvailable reports whether the installed Caddy has the Coraza module.
 func wafAvailable() bool {
 	waf.Lock()
 	defer waf.Unlock()
 	if !waf.known {
-		out, _ := exec.Command("caddy", "list-modules").Output()
+		out, _ := caddyCmd("caddy", "list-modules").Output()
 		waf.ok, waf.known = bytes.Contains(out, []byte("http.handlers.waf")), true
 	}
 	return waf.ok
@@ -89,12 +101,12 @@ func (s *Server) doInstallWAF(o io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(o, "Got %.1f MB; checking the binary\n", float64(n)/(1<<20))
-	mods, err := exec.Command(tmp, "list-modules").Output()
+	mods, err := caddyCmd(tmp, "list-modules").Output()
 	if err != nil || !bytes.Contains(mods, []byte("http.handlers.waf")) {
 		os.Remove(tmp)
 		return errors.New("the downloaded Caddy doesn't run or lacks the WAF module")
 	}
-	ver, _ := exec.Command(tmp, "version").Output()
+	ver, _ := caddyCmd(tmp, "version").Output()
 	fmt.Fprintf(o, "Caddy %s", ver)
 
 	if _, err := os.Stat(caddyDefault); err != nil {
@@ -106,7 +118,7 @@ func (s *Server) doInstallWAF(o io.Writer) error {
 	if err := os.Rename(tmp, caddyBin); err != nil {
 		return err
 	}
-	if err := run("caddy", "validate", "--config", CaddyMain, "--adapter", "caddyfile"); err == nil {
+	if err := caddyValidate(); err == nil {
 		err = run("systemctl", "restart", "caddy")
 	}
 	if err != nil {
